@@ -1,0 +1,54 @@
+# Start everything:  docker compose up --build
+# More workers:      docker compose up --build --scale worker=4
+# Copy .env.example to .env first and set real values.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: scheduler
+      POSTGRES_USER: scheduler
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    # Not published to the host. For a SQL shell: docker compose exec postgres psql -U scheduler
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scheduler -d scheduler"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: &app-env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/scheduler
+      SPRING_DATASOURCE_USERNAME: scheduler
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SCHEDULER_API_KEY: ${SCHEDULER_API_KEY:?set SCHEDULER_API_KEY in .env}
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: logstash
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  # Workers claim and run jobs. Their HTTP port is not published; only health and metrics matter there.
+  worker:
+    build: .
+    depends_on:
+      api:
+        condition: service_healthy # the API runs the schema migration first
+    environment:
+      <<: *app-env
+      SCHEDULER_WORKER_ENABLED: "true"
+    deploy:
+      replicas: 2
+    stop_grace_period: 30s
+
+volumes:
+  pgdata:
